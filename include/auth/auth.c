@@ -4,11 +4,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <pwd.h>
-#include <crypt.h>
 #include <time.h>
 #include <errno.h>
 
 #include "auth.h"
+#include "auth/pwdb.h"
 
 #define SHADOW_FILE "/etc/shadow"
 
@@ -144,7 +144,7 @@ static int get_hash(const char *username, char *hash, size_t size)
 
 int auth_check(const char *username, const char *password)
 {
-    struct passwd *pw;
+    struct civi_pw pw;
     char hash[512];
     char *encrypted;
     int result;
@@ -152,30 +152,31 @@ int auth_check(const char *username, const char *password)
     if (!username || !password)
         return AUTH_ERROR;
 
-    if (!(pw = getpwnam(username)))
+    if (civi_getpwnam(username, &pw) < 0)
         return AUTH_DENIED;
 
     result = get_hash(username, hash, sizeof(hash));
 
     if (result == -1) {
-        if (!pw->pw_passwd || !*pw->pw_passwd ||
-            pw->pw_passwd[0] == 'x' ||
-            pw->pw_passwd[0] == '!' ||
-            pw->pw_passwd[0] == '*')
-            return AUTH_ERROR;
+        const char *p = pw.passwd;
 
-        if (strlen(pw->pw_passwd) >= sizeof(hash))
+        if (!p || !*p || p[0] == 'x' || p[0] == '!' || p[0] == '*' ||
+            strlen(p) >= sizeof(hash)) {
+            civi_pw_free(&pw);
             return AUTH_ERROR;
+        }
 
-        strcpy(hash, pw->pw_passwd);
+        strcpy(hash, p);
     } else if (result == 0) {
+        civi_pw_free(&pw);
         return AUTH_DENIED;
     }
 
+    civi_pw_free(&pw);
+
     encrypted = crypt(password, hash);
 
-    if (!encrypted)
-        return AUTH_ERROR;
+    if (!encrypted) return AUTH_ERROR;
 
     return hash_equal(encrypted, hash) ? AUTH_OK : AUTH_DENIED;
 }

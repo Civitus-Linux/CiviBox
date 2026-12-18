@@ -31,7 +31,7 @@ endif
 
 COMMANDS := $(foreach file,$(COMMAND_SOURCES),$(basename $(notdir $(file))))
 
-SRC = main.c etc/common.c include/auth/auth.c $(COMMAND_SOURCES)
+SRC = main.c etc/common.c include/auth/auth.c include/auth/pwdb.c $(COMMAND_SOURCES)
 
 .PHONY: all clean menuconfig
 

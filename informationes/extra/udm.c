@@ -20,8 +20,6 @@
 #define _DEFAULT_SOURCE
 #include <dirent.h>
 #include <fcntl.h>
-#include <grp.h>
-#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +29,8 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "auth/auth.h"
+#include "auth/pwdb.h"
+#include <poll.h>
 
 enum { LEFT = 1000, RIGHT, TAB, ENTER, BACK, QUIT };
 
@@ -38,9 +38,10 @@ enum { LEFT = 1000, RIGHT, TAB, ENTER, BACK, QUIT };
 #define HEIGHT      11
 #define INPUT       64
 #define DESKTOP_MAX 128
+#define PASSMAX     256
 #define UDM_DIR     "/etc/udm"
 
-static char message[INPUT], username[INPUT], password[INPUT];
+static char message[INPUT], username[INPUT], password[PASSMAX];
 static char *desktops[DESKTOP_MAX];
 static int ndesktops, selected, focus;
 static struct termios old;
@@ -53,8 +54,9 @@ static void tui_init(void)
   struct termios raw;
 
   tcgetattr(0, &old);
+  old.c_lflag |= ICANON | ECHO | ECHOE | ECHOK | ISIG | IEXTEN;
+  old.c_iflag |= ICRNL | IXON;
   raw = old;
-  raw.c_lflag &= ~(ICANON | ECHO);
   raw.c_cc[VMIN] = 1;
   raw.c_cc[VTIME] = 0;
   tcsetattr(0, TCSANOW, &raw);
@@ -68,14 +70,29 @@ static void tui_end(void)
   fflush(stdout);
 }
 
+static int key_ready(void)
+{
+  struct pollfd p = { 0, POLLIN, 0 };
+  return poll(&p, 1, 50) > 0;
+}
+
 static int getkey(void)
 {
-  unsigned char c, s[2];
+  unsigned char c, s;
+  int key = 0;
 
   if (read(0, &c, 1) != 1) return QUIT;
   if (c == '\033') {
-    if (read(0, s, 2) != 2 || s[0] != '[') return 0;
-    return s[1] == 'D' ? LEFT : s[1] == 'C' ? RIGHT : 0;
+    if (!key_ready() || read(0, &s, 1) != 1) return 0;   /* ESC sozinho */
+    if (s != '[' && s != 'O') return 0;
+    while (key_ready() && read(0, &s, 1) == 1) {
+      if (s == '[') continue;                  /* F1-F5 do console: ESC [ [ A */
+      if (s >= 0x40 && s <= 0x7e) {            /* byte final */
+        key = s == 'D' ? LEFT : s == 'C' ? RIGHT : 0;
+        break;
+      }
+    }
+    return key;
   }
   if (c == '\t') return TAB;
   if (c == '\n' || c == '\r') return ENTER;
@@ -109,13 +126,13 @@ static void text(int x, int y, const char *s, int active)
   printf(active ? "\033[7m%s\033[0m" : "%s", s);
 }
 
-static void input(char *buf, int key)
+static void input(char *buf, size_t size, int key)
 {
   size_t len = strlen(buf);
 
   message[0] = '\0';
   if (key == BACK && len) buf[len - 1] = '\0';
-  else if (key >= 32 && key <= 126 && len < INPUT - 1) {
+  else if (key >= 32 && key <= 126 && len < size - 1) {
     buf[len] = key;
     buf[len + 1] = '\0';
   }
@@ -124,7 +141,7 @@ static void input(char *buf, int key)
 static void draw(void)
 {
   struct winsize ws;
-  char opt[128], hidden[INPUT], *buf;
+  char opt[128], hidden[WIDTH], *buf;
   const char *hint;
   int x, y, len;
 
@@ -136,6 +153,7 @@ static void draw(void)
 
   snprintf(opt, sizeof opt, "< %s >", desktops[selected]);
   len = strlen(password);
+  if (len > WIDTH - 6) len = WIDTH - 6;
   memset(hidden, '*', len);
   hidden[len] = '\0';
 
@@ -152,6 +170,7 @@ static void draw(void)
     buf = focus == 1 ? username : password;
     hint = focus == 1 ? "Username" : "Password";
     len = *buf ? (int)strlen(buf) : (int)strlen(hint);
+    if (len > WIDTH - 6) len = WIDTH - 6;
     cursor(x + (WIDTH - len) / 2 + len, y + 3 + focus);
     printf("\033[?25h");
   }
@@ -172,11 +191,14 @@ static void scan_desktops(void)
   closedir(d);
 }
 
-static int session(const struct passwd *pw)
+static int session(const struct civi_pw *pw)
 {
   char path[512], log[512];
   int fd, st;
-  pid_t pid = fork();
+  pid_t pid;
+
+  tcflush(0, TCIFLUSH);   /* descarta teclas digitadas antes do login */
+  pid = fork();
 
   if (pid < 0) return -1;
   if (pid > 0) {
@@ -188,24 +210,28 @@ static int session(const struct passwd *pw)
 
   if (setsid() < 0) _exit(1);
   ioctl(0, TIOCSCTTY, 1);
-  fchown(0, pw->pw_uid, pw->pw_gid);
-  fchmod(0, 0620);
+  fchown(0, pw->uid, pw->gid);
+  fchmod(0, 0600);
 
-  if (initgroups(pw->pw_name, pw->pw_gid) < 0 ||
-      setgid(pw->pw_gid) < 0 || setuid(pw->pw_uid) < 0 ||
-      chdir(pw->pw_dir) < 0) _exit(1);
+  if (civi_initgroups(pw->name, pw->gid) < 0 || setgid(pw->gid) < 0 || setuid(pw->uid) < 0) {
+    dprintf(2, "udm: cannot drop privileges for %s\n", pw->name);
+    _exit(1);
+  }
+  if (chdir(pw->dir) < 0 && chdir("/") < 0) _exit(1);
 
   clearenv();
-  setenv("HOME", pw->pw_dir, 1);
-  setenv("USER", pw->pw_name, 1);
-  setenv("LOGNAME", pw->pw_name, 1);
-  setenv("SHELL", pw->pw_shell, 1);
+  setenv("HOME", pw->dir, 1);
+  setenv("USER", pw->name, 1);
+  setenv("LOGNAME", pw->name, 1);
+  setenv("SHELL", pw->shell[0] ? pw->shell : "/bin/sh", 1);
   setenv("TERM", "linux", 1);
   setenv("PATH", "/usr/local/bin:/usr/bin:/bin", 1);
 
-  snprintf(log, sizeof log, "%s/.udm.log", pw->pw_dir);
-  fd = open(log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
-  if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); }
+  snprintf(log, sizeof log, "%s/.udm.log", pw->dir);
+  fd = open(log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (fd < 0) fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+  if (fd < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0) _exit(1);
+  if (fd > 2) close(fd);
 
   snprintf(path, sizeof path, UDM_DIR "/%s", desktops[selected]);
   execl("/bin/sh", "sh", path, (char *)NULL);
@@ -214,14 +240,16 @@ static int session(const struct passwd *pw)
 
 int udm_cmd(void)
 {
-  struct passwd *pw;
+  struct civi_pw pw;
   int key, r;
 
   if (geteuid() != 0) { puts("Are you root?"); return 1; }
 
   scan_desktops();
   if (!ndesktops) { fputs("udm: no desktops in " UDM_DIR "\n", stderr); return 1; }
-  freopen("/var/log/udm.log", "a", stderr);
+  int lf = open("/var/log/udm.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+  if (lf < 0) lf = open("/dev/null", O_WRONLY | O_CLOEXEC);
+  if (lf >= 0) { dup2(lf, 2); close(lf); }
 
   tui_init();
   for (;;) {
@@ -230,8 +258,8 @@ int udm_cmd(void)
 
     if (focus == 0 && key == LEFT) selected = (selected + ndesktops - 1) % ndesktops;
     if (focus == 0 && key == RIGHT) selected = (selected + 1) % ndesktops;
-    if (focus == 1) input(username, key);
-    if (focus == 2) input(password, key);
+    if (focus == 1) input(username, 33, key);
+    if (focus == 2) input(password, sizeof password, key);
     if (key == TAB) focus = (focus + 1) % 4;
     if (key != ENTER) continue;
 
@@ -239,13 +267,17 @@ int udm_cmd(void)
 
     r = auth_check(username, password);
     explicit_bzero(password, sizeof password);
-    if (r == AUTH_OK && (pw = getpwnam(username))) {
+    if (r == AUTH_OK && civi_getpwnam(username, &pw) == 0) {
       clear();
       tui_end();
-      if (session(pw)) fputs("udm: session failed, see ~/.udm.log\n", stderr);
+      if (session(&pw)) fputs("udm: session failed, see /var/log/udm.log\n", stderr);
+      civi_pw_free(&pw);
       return 0;
     }
     snprintf(message, sizeof message, "%s", r == AUTH_DENIED ? "Invalid login" : "Authentication error");
+    draw();
+    sleep(2);
+    tcflush(0, TCIFLUSH);
     focus = 2;
   }
 
